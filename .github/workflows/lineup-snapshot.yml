@@ -45,11 +45,26 @@ jobs:
       - name: Check the store is private and load its key
         env:
           DEPLOY_KEY: ${{ secrets.LINEUP_SNAPSHOT_DEPLOY_KEY }}
+          RUN_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ -z "$DEPLOY_KEY" ]; then echo "::error::LINEUP_SNAPSHOT_DEPLOY_KEY is not set"; exit 1; fi
-          code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$STORE")
-          if [ "$code" != "404" ]; then echo "::error::$STORE answers $code without credentials; it must be private"; exit 1; fi
+          # A 403 here is GitHub's limit on unauthenticated calls from a shared
+          # runner IP (2026-12-02 and 12-03 both failed so), not an answer about
+          # the store. Retry, then ask again with this run's own token, which
+          # cannot see another private repository: the store passes only on a
+          # 404, and a 200 (anyone can read it) always fails.
+          code=""
+          for attempt in 1 2 3; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$STORE")
+            [ "$code" = "403" ] || [ "$code" = "429" ] || break
+            sleep $((attempt * 20))
+          done
+          if [ "$code" = "403" ] || [ "$code" = "429" ]; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $RUN_TOKEN" "https://api.github.com/repos/$STORE")
+            echo "Unauthenticated check was rate limited; asked with this run's token: $code"
+          fi
+          if [ "$code" != "404" ]; then echo "::error::$STORE answers $code; it must be private"; exit 1; fi
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/lineup_snapshot
           chmod 600 ~/.ssh/lineup_snapshot
